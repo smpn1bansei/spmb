@@ -1,0 +1,19 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "hasil_seleksi",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "jalurPendaftaran",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "skorAkhir",
+          "order": "DESCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

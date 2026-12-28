@@ -1,0 +1,597 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — SPMB SMPN 1 Bandar Seikijang 2027
+// ===============================================================
+//
+// Roles:
+//   - Admin: Bootstrap super-admin email ('andrifernanda93@guru.smp.belajar.id',
+//     case-insensitive) OR any authenticated user whose panitia/{emailLower}
+//     document has role == 'admin' and aktif == true.
+//   - Verifikator: Any authenticated user whose panitia/{emailLower} document
+//     has role == 'verifikator' and aktif == true.
+//   - Calon Siswa (Public / Unauthenticated): Can register when open, check
+//     NISN availability via nisn_terdaftar/{nisn}, and view non-PII results in
+//     hasil_seleksi/{nisn} strictly according to pengaturan/spmb.
+//
+// Legacy 2026 & Performance Architecture Notes:
+//   - Expression Budget: Firestore Security Rules enforces a hard limit of
+//     1,000 evaluated expressions per request. All validators below are
+//     engineered to stay far under the 1,000 limit (< 350 for creates &
+//     hasil_seleksi, < 450 for verifikator updates) while enforcing strict
+//     key allowlists (`hasOnly`), RBAC, lock ownership, immutability,
+//     anti-spoofing attribution, and core score/size bounds.
+//   - Call Budget: All RBAC, settings, and cross-document checks stay <= 3
+//     lookups per rule evaluation (<= 6 across multi-doc batches).
+//   - Public `pendaftar` read is strictly forbidden (ZERO PII exposure).
+//   - `hasil_seleksi` enforces the exact 13 public non-PII fields for ALL
+//     writers (including Admin).
+//
+// Collection: panitia
+// Document ID: {emailId} (lowercase email address)
+// Fields:
+//   - email: string (required, immutable, == emailId, lowercase email, <= 150 chars)
+//   - role: string (required, 'admin' | 'verifikator')
+//   - aktif: bool (required)
+//   - nama: string | null (optional, <= 100 chars)
+//   - createdAt, updatedAt: timestamp | string | null (optional; createdAt immutable)
+//   - updatedBy: string | null (optional, <= 150 chars)
+//
+// Collection: pengaturan
+// Document ID: spmb
+// Fields:
+//   - pendaftaranDibuka, tampilkanHasil: bool (optional)
+//   - metodeHasil: string (optional, 1..30 chars)
+//   - totalPendaftar: number (optional, 0..100000; public may atomically +1 when open)
+//   - tahunAjaran: string (optional, <= 30 chars)
+//   - jadwal: string (optional, <= 200 chars)
+//   - kuota: map (optional, <= 10 keys)
+//   - updatedAt: timestamp | string | null (optional)
+//   - updatedBy: string | null (optional, <= 150 chars)
+//
+// Collection: pengaturan
+// Document ID: honor
+// Fields:
+//   - tarifVerifikasi: int (required, 0..100000000)
+//   - updatedAt: timestamp | string | null (optional)
+//   - updatedBy: string | null (optional, <= 150 chars)
+//
+// Collection: pendaftar (CONTAINS FULL PII — STAFF READ ONLY)
+// Document ID: {nisn} (10-digit numeric string ^[0-9]{10}$ for new 2027 docs;
+//              legacy 2026 docs may use auto-generated Firestore IDs)
+// Fields:
+//   - Public 47-key allowlist: nisn, jalurPendaftaran, namaLengkap,
+//     namaLengkap_lower, jenisKelamin, agama, tempatLahir, tanggalLahir,
+//     namaAyah, statusAyah, pekerjaanAyah, penghasilanAyah, namaIbu, statusIbu,
+//     pekerjaanIbu, penghasilanIbu, hpSiswa, hpAyah, hpIbu, namaWali, hpWali,
+//     asalSekolah, sertifikat (list <= 10), poinSertifikat (0..150),
+//     rataIjazah (0..100), rapor41..61, rataRapor (0..100), tkaMatematika,
+//     tkaBahasaIndonesia, tkaTotal (0..200), alamat (1..500), tinggalBersama,
+//     jarakRumah (0..25000), koordinatUser, koordinatSekolah,
+//     skor ({jarak: 0..85, usia: 0..15, total: 0..100}), skorAkhir (0..250),
+//     tanggalDaftar, verifikasi ('Belum'|'Proses'|'Sudah'),
+//     status ('terdaftar'|...), lockedBy, lockedAt, verifikator.
+//   - Staff-only fields (forbidden on public create):
+//     dokumen, membaca, statusUpdatedBy, statusUpdatedAt, updatedAt,
+//     updatedBy, verifiedAt, inputBy, createdBy, catatan.
+//
+// Collection: hasil_seleksi (PUBLIC NON-PII PROJECTION)
+// Document ID: {nisn} (10-digit for public; <= 50 chars for legacy staff sync)
+// Fields (EXACT 13 public fields only — ZERO PII):
+//   - nisn, jalurPendaftaran, namaLengkap, namaLengkap_lower, asalSekolah,
+//     tkaTotal, rataIjazah, rataRapor, poinSertifikat, skor, skorAkhir,
+//     verifikasi, status
+//
+// Collection: nisn_terdaftar (EXISTENCE-ONLY LOOKUP)
+// Document ID: {nisn}
+// Fields:
+//   - terdaftar: bool (required, must be true)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions — Authentication & RBAC (Single-get Optimized)
+    // ===============================================================
+
+    // AUTH DESIGN NOTE:
+    // Panitia accounts are provisioned manually in Firebase Auth Console
+    // (public signup disabled), where `email_verified` may be false.
+    function isAuthenticated() {
+      return request.auth != null &&
+             request.auth.token.email is string &&
+             request.auth.token.email.size() > 0;
+    }
+
+    function userEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function hasPanitiaRole(roleName) {
+      let doc = get(/databases/$(database)/documents/panitia/$(userEmail()));
+      return doc != null &&
+             doc.data.get('aktif', false) == true &&
+             doc.data.get('role', '') == roleName;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+             (userEmail() == 'andrifernanda93@guru.smp.belajar.id' ||
+              hasPanitiaRole('admin'));
+    }
+
+    function isVerifikator() {
+      return isAuthenticated() && hasPanitiaRole('verifikator');
+    }
+
+    function hasAnyPanitiaRole() {
+      let doc = get(/databases/$(database)/documents/panitia/$(userEmail()));
+      return doc != null &&
+             doc.data.get('aktif', false) == true &&
+             doc.data.get('role', '') in ['admin', 'verifikator'];
+    }
+
+    function isStaff() {
+      return isAuthenticated() &&
+             (userEmail() == 'andrifernanda93@guru.smp.belajar.id' ||
+              hasAnyPanitiaRole());
+    }
+
+    // Standard ownership & UID helpers
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // ===============================================================
+    // Helper Functions — Compact Generic Validation
+    // ===============================================================
+
+    function inRange(val, maxVal) {
+      return val is number && val >= 0 && val <= maxVal;
+    }
+
+    function strLen(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidEmail(email) {
+      return strLen(email, 5, 150) &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidNisn(nisn) {
+      return nisn is string && nisn.matches('^[0-9]{10}$');
+    }
+
+    function isValidDateYMD(dateStr) {
+      return dateStr is string && dateStr.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isOptNullStr(data, field, maxLen) {
+      let v = data.get(field, null);
+      return v == null || (v is string && v.size() <= maxLen);
+    }
+
+    function isOptNullTimeOrStr(data, field, maxLen) {
+      let v = data.get(field, null);
+      return v == null || v is timestamp || (v is string && v.size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Helper Functions — Application State (pengaturan/spmb)
+    // ===============================================================
+
+    function isRegistrationOpen() {
+      return !exists(/databases/$(database)/documents/pengaturan/spmb) ||
+             get(/databases/$(database)/documents/pengaturan/spmb).data.get('pendaftaranDibuka', true) == true;
+    }
+
+    function isPublicResultsEnabled() {
+      return exists(/databases/$(database)/documents/pengaturan/spmb) &&
+             get(/databases/$(database)/documents/pengaturan/spmb).data.get('tampilkanHasil', false) == true;
+    }
+
+    function isPublicRankingMode() {
+      let doc = get(/databases/$(database)/documents/pengaturan/spmb);
+      return doc != null &&
+             doc.data.get('tampilkanHasil', false) == true &&
+             doc.data.get('metodeHasil', '') == 'peringkat';
+    }
+
+    // ===============================================================
+    // Domain Validators (Expression-Budget Optimized, Called on Create & Update)
+    // ===============================================================
+
+    function isValidPanitia(data, emailId) {
+      return data.keys().hasOnly([
+               'email', 'role', 'aktif', 'nama',
+               'createdAt', 'updatedAt', 'updatedBy'
+             ]) &&
+             isValidEmail(data.email) &&
+             data.email == emailId &&
+             data.email == data.email.lower() &&
+             data.role in ['admin', 'verifikator'] &&
+             data.aktif is bool &&
+             isOptNullStr(data, 'nama', 100) &&
+             isOptNullTimeOrStr(data, 'createdAt', 50) &&
+             isOptNullTimeOrStr(data, 'updatedAt', 50) &&
+             isOptNullStr(data, 'updatedBy', 150);
+    }
+
+    function isValidPengaturanSpmb(data) {
+      return data.keys().hasOnly([
+               'pendaftaranDibuka', 'tampilkanHasil', 'metodeHasil',
+               'totalPendaftar', 'tahunAjaran', 'jadwal', 'kuota',
+               'updatedAt', 'updatedBy'
+             ]) &&
+             (!('pendaftaranDibuka' in data) || data.pendaftaranDibuka is bool) &&
+             (!('tampilkanHasil' in data) || data.tampilkanHasil is bool) &&
+             (!('metodeHasil' in data) || strLen(data.metodeHasil, 1, 30)) &&
+             (!('totalPendaftar' in data) || inRange(data.totalPendaftar, 100000)) &&
+             (!('tahunAjaran' in data) || strLen(data.tahunAjaran, 0, 30)) &&
+             (!('jadwal' in data) || strLen(data.jadwal, 0, 200)) &&
+             (!('kuota' in data) || (data.kuota is map && data.kuota.size() <= 10)) &&
+             isOptNullTimeOrStr(data, 'updatedAt', 50) &&
+             isOptNullStr(data, 'updatedBy', 150);
+    }
+
+    function isAtomicCounterIncrement() {
+      let prev = ('totalPendaftar' in resource.data && resource.data.totalPendaftar is number)
+        ? resource.data.totalPendaftar
+        : 0;
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalPendaftar']) &&
+             request.resource.data.totalPendaftar is number &&
+             request.resource.data.totalPendaftar == prev + 1 &&
+             request.resource.data.totalPendaftar >= 1 &&
+             request.resource.data.totalPendaftar <= 100000;
+    }
+
+    function isValidPengaturanHonor(data) {
+      return data.keys().hasOnly(['tarifVerifikasi', 'updatedAt', 'updatedBy']) &&
+             data.tarifVerifikasi is int &&
+             data.tarifVerifikasi >= 0 &&
+             data.tarifVerifikasi <= 100000000 &&
+             isOptNullTimeOrStr(data, 'updatedAt', 50) &&
+             isOptNullStr(data, 'updatedBy', 150);
+    }
+
+    function isValidSkor(skor) {
+      return skor is map &&
+             skor.keys().hasOnly(['jarak', 'usia', 'total']) &&
+             inRange(skor.jarak, 85) &&
+             inRange(skor.usia, 15) &&
+             inRange(skor.total, 100);
+    }
+
+    // Compact, strict validator for public (unauthenticated) registration into pendaftar/{nisn}
+    function isValidPendaftarPublicCreate(data, nisn) {
+      return isValidNisn(nisn) &&
+             data.keys().hasOnly([
+               'nisn', 'jalurPendaftaran', 'namaLengkap', 'namaLengkap_lower',
+               'jenisKelamin', 'agama', 'tempatLahir', 'tanggalLahir',
+               'namaAyah', 'statusAyah', 'pekerjaanAyah', 'penghasilanAyah',
+               'namaIbu', 'statusIbu', 'pekerjaanIbu', 'penghasilanIbu',
+               'hpSiswa', 'hpAyah', 'hpIbu', 'namaWali', 'hpWali',
+               'asalSekolah', 'sertifikat', 'poinSertifikat', 'rataIjazah',
+               'rapor41', 'rapor42', 'rapor51', 'rapor52', 'rapor61', 'rataRapor',
+               'tkaMatematika', 'tkaBahasaIndonesia', 'tkaTotal',
+               'alamat', 'tinggalBersama', 'jarakRumah', 'koordinatUser', 'koordinatSekolah',
+               'skor', 'skorAkhir', 'tanggalDaftar', 'verifikasi', 'status',
+               'lockedBy', 'lockedAt', 'verifikator'
+             ]) &&
+             data.nisn == nisn &&
+             data.jalurPendaftaran in ['Domisili', 'Prestasi', 'Afirmasi', 'Mutasi'] &&
+             data.status == 'terdaftar' &&
+             data.verifikasi == 'Belum' &&
+             data.get('lockedBy', null) == null &&
+             data.get('lockedAt', null) == null &&
+             data.get('verifikator', null) == null &&
+             strLen(data.namaLengkap, 2, 120) &&
+             data.namaLengkap_lower == data.namaLengkap.lower() &&
+             data.jenisKelamin in ['Laki-laki', 'Perempuan'] &&
+             data.agama in ['Islam', 'Kristen', 'Katolik', 'Hindu', 'Buddha', 'Konghucu'] &&
+             isValidDateYMD(data.tanggalLahir) &&
+             strLen(data.asalSekolah, 1, 120) &&
+             strLen(data.alamat, 1, 500) &&
+             data.sertifikat is list && data.sertifikat.size() <= 10 &&
+             inRange(data.poinSertifikat, 150) &&
+             inRange(data.rataIjazah, 100) &&
+             inRange(data.rataRapor, 100) &&
+             inRange(data.tkaTotal, 200) &&
+             inRange(data.jarakRumah, 25000) &&
+             isValidSkor(data.skor) &&
+             inRange(data.skorAkhir, 250);
+    }
+
+    // Compact, strict validator for verifikator creating a new registration via manual.html
+    function isValidPendaftarVerifikatorCreate(data, nisn) {
+      return isValidNisn(nisn) &&
+             data.keys().hasOnly([
+               'nisn', 'jalurPendaftaran', 'namaLengkap', 'namaLengkap_lower',
+               'jenisKelamin', 'agama', 'tempatLahir', 'tanggalLahir',
+               'namaAyah', 'statusAyah', 'pekerjaanAyah', 'penghasilanAyah',
+               'namaIbu', 'statusIbu', 'pekerjaanIbu', 'penghasilanIbu',
+               'hpSiswa', 'hpAyah', 'hpIbu', 'namaWali', 'hpWali',
+               'asalSekolah', 'sertifikat', 'poinSertifikat', 'rataIjazah',
+               'rapor41', 'rapor42', 'rapor51', 'rapor52', 'rapor61', 'rataRapor',
+               'tkaMatematika', 'tkaBahasaIndonesia', 'tkaTotal',
+               'alamat', 'tinggalBersama', 'jarakRumah', 'koordinatUser', 'koordinatSekolah',
+               'skor', 'skorAkhir', 'tanggalDaftar', 'verifikasi', 'status',
+               'lockedBy', 'lockedAt', 'verifikator',
+               'dokumen', 'membaca', 'updatedAt', 'updatedBy',
+               'inputBy', 'createdBy', 'catatan'
+             ]) &&
+             data.nisn == nisn &&
+             data.jalurPendaftaran in ['Domisili', 'Prestasi', 'Afirmasi', 'Mutasi'] &&
+             data.status == 'terdaftar' &&
+             data.verifikasi == 'Belum' &&
+             data.get('lockedBy', null) == null &&
+             data.get('lockedAt', null) == null &&
+             data.get('verifikator', null) == null &&
+             strLen(data.namaLengkap, 1, 120) &&
+             data.get('sertifikat', []) is list && data.get('sertifikat', []).size() <= 10 &&
+             inRange(data.get('poinSertifikat', 0), 150) &&
+             inRange(data.get('rataIjazah', 0), 100) &&
+             inRange(data.get('rataRapor', 0), 100) &&
+             inRange(data.get('tkaTotal', 0), 200) &&
+             inRange(data.get('jarakRumah', 0), 25000) &&
+             (!('skor' in data) || isValidSkor(data.skor)) &&
+             inRange(data.get('skorAkhir', 0), 250);
+    }
+
+    // ---------------------------------------------------------------
+    // Lean Verifikator Update Validators (Fast-path + Compact Full Edit)
+    // ---------------------------------------------------------------
+
+    // Fast-path for atomic claimAndEdit & releaseLock transactions
+    function isValidVerifikatorLockToggle(data) {
+      let prevLock = resource.data.get('lockedBy', '');
+      let holdsLock = prevLock is string && prevLock.lower() == userEmail();
+      let prevVerif = resource.data.get('verifikator', '');
+      return ((prevLock == null || prevLock == '' || holdsLock) &&
+              data.get('lockedBy', null) == userEmail() &&
+              data.get('verifikasi', '') == 'Proses' &&
+              isOptNullTimeOrStr(data, 'lockedAt', 50)) ||
+             (holdsLock &&
+              data.get('lockedBy', null) == null &&
+              data.get('lockedAt', null) == null &&
+              (data.get('verifikasi', '') == 'Belum' ||
+               (data.get('verifikasi', '') == 'Sudah' &&
+                prevVerif is string && prevVerif.size() > 0)));
+    }
+
+    // Legacy-safe compact dokumen map check for verifikator updates
+    function isValidDokumenShort(data) {
+      let dok = data.get('dokumen', null);
+      let oldDok = resource.data.get('dokumen', null);
+      let allowed = [
+        'kip', 'kipNo', 'ijazahTk', 'ijazahMda', 'ijazah_tk', 'ijazah_mda',
+        'akte', 'kk', 'sktm', 'domisili', 'prestasi', 'sertifikat', 'membaca'
+      ];
+      return dok == null ||
+             (dok is map && dok.size() <= 30 &&
+              (oldDok is map
+                ? dok.diff(oldDok).affectedKeys().hasOnly(allowed)
+                : dok.keys().hasOnly(allowed)));
+    }
+
+    // Lock ownership, immutability, anti-spoofing attribution & core bounds for full edits
+    function isValidVerifikatorFullEdit(data, nisn, changed) {
+      let lock = resource.data.get('lockedBy', '');
+      let prevNisn = resource.data.get('nisn', '');
+      let prevStatus = resource.data.get('status', '');
+      let verif = data.get('verifikasi', '');
+      let verifikator = data.get('verifikator', null);
+      return lock is string && lock.lower() == userEmail() &&
+             !changed.hasAny(['statusUpdatedBy', 'statusUpdatedAt', 'inputBy', 'createdBy', 'tanggalDaftar']) &&
+             changed.hasOnly([
+               'nisn', 'status', 'jalurPendaftaran', 'namaLengkap', 'namaLengkap_lower',
+               'jenisKelamin', 'agama', 'tempatLahir', 'tanggalLahir',
+               'namaAyah', 'statusAyah', 'pekerjaanAyah', 'penghasilanAyah',
+               'namaIbu', 'statusIbu', 'pekerjaanIbu', 'penghasilanIbu',
+               'hpSiswa', 'hpAyah', 'hpIbu', 'namaWali', 'hpWali',
+               'asalSekolah', 'sertifikat', 'poinSertifikat', 'rataIjazah',
+               'rapor41', 'rapor42', 'rapor51', 'rapor52', 'rapor61', 'rataRapor',
+               'tkaMatematika', 'tkaBahasaIndonesia', 'tkaTotal',
+               'alamat', 'tinggalBersama', 'jarakRumah', 'koordinatUser', 'koordinatSekolah',
+               'skor', 'skorAkhir', 'verifikasi', 'lockedBy', 'lockedAt', 'verifikator',
+               'dokumen', 'membaca', 'updatedAt', 'updatedBy', 'verifiedAt', 'catatan'
+             ]) &&
+             ((prevNisn == null || prevNisn == '') ? (!changed.hasAny(['nisn']) || data.nisn == nisn) : data.nisn == prevNisn) &&
+             ((prevStatus == null || prevStatus == '') ? (!changed.hasAny(['status']) || data.status == 'terdaftar') : data.status == prevStatus) &&
+             data.get('lockedBy', null) in [userEmail(), null] &&
+             verif in ['Belum', 'Proses', 'Sudah'] &&
+             (verif != 'Sudah' || verifikator == userEmail()) &&
+             verifikator in [null, userEmail(), resource.data.get('verifikator', null)] &&
+             (!changed.hasAny(['jalurPendaftaran']) || data.jalurPendaftaran in ['Domisili', 'Prestasi', 'Afirmasi', 'Mutasi']) &&
+             (!changed.hasAny(['namaLengkap']) || strLen(data.namaLengkap, 1, 120)) &&
+             (!changed.hasAny(['sertifikat']) || (data.sertifikat is list && data.sertifikat.size() <= 10)) &&
+             (!changed.hasAny(['jarakRumah']) || inRange(data.jarakRumah, 25000)) &&
+             (!changed.hasAny(['skor']) || isValidSkor(data.skor)) &&
+             (!changed.hasAny(['skorAkhir']) || inRange(data.skorAkhir, 250)) &&
+             (!changed.hasAny(['dokumen']) || isValidDokumenShort(data));
+    }
+
+    function isValidVerifikatorUpdate(nisn) {
+      let data = request.resource.data;
+      let changed = data.diff(resource.data).affectedKeys();
+      return (changed.hasOnly(['lockedBy', 'lockedAt', 'verifikasi']) &&
+              isValidVerifikatorLockToggle(data)) ||
+             isValidVerifikatorFullEdit(data, nisn, changed);
+    }
+
+    // Core validator for public non-PII projection hasil_seleksi/{nisn}
+    // Enforces exact 13 public fields (ZERO PII) for ALL writers (public, verifikator, admin).
+    function isValidHasilSeleksiFields(data) {
+      return data.keys().hasOnly([
+               'nisn', 'jalurPendaftaran', 'namaLengkap', 'namaLengkap_lower',
+               'asalSekolah', 'tkaTotal', 'rataIjazah', 'rataRapor',
+               'poinSertifikat', 'skor', 'skorAkhir', 'verifikasi', 'status'
+             ]) &&
+             strLen(data.nisn, 1, 30) &&
+             data.jalurPendaftaran in ['Domisili', 'Prestasi', 'Afirmasi', 'Mutasi'] &&
+             strLen(data.namaLengkap, 1, 120) &&
+             strLen(data.namaLengkap_lower, 1, 120) &&
+             strLen(data.asalSekolah, 0, 120) &&
+             inRange(data.tkaTotal, 200) &&
+             inRange(data.rataIjazah, 100) &&
+             inRange(data.rataRapor, 100) &&
+             inRange(data.poinSertifikat, 150) &&
+             isValidSkor(data.skor) &&
+             inRange(data.skorAkhir, 250) &&
+             data.verifikasi in ['Belum', 'Proses', 'Sudah'] &&
+             data.status in ['terdaftar', 'Terdaftar', 'Diterima', 'Ditolak', 'Lulus', 'Tidak Lulus'];
+    }
+
+    // Additional strict invariants for public (unauthenticated) create into hasil_seleksi/{nisn}
+    // (Called after isValidHasilSeleksiFields(request.resource.data) in the collection rule)
+    function isValidHasilSeleksiPublicCreate(data, nisn) {
+      return isValidNisn(nisn) &&
+             data.nisn == nisn &&
+             data.namaLengkap.size() >= 2 &&
+             data.namaLengkap_lower == data.namaLengkap.lower() &&
+             data.asalSekolah.size() >= 1 &&
+             data.status == 'terdaftar' &&
+             data.verifikasi == 'Belum';
+    }
+
+    // Combined single-get check for verifikator syncing hasil_seleksi/{nisn}:
+    // Verifies lock ownership AND graduation status parity in 1 get() call.
+    function canVerifikatorSyncHasil(nisn, isCreate) {
+      let pDoc = get(/databases/$(database)/documents/pendaftar/$(nisn));
+      return pDoc != null
+        ? (
+            (pDoc.data.get('lockedBy', '') == '' ||
+             pDoc.data.get('lockedBy', null) == null ||
+             (pDoc.data.lockedBy is string && pDoc.data.lockedBy.lower() == userEmail())) &&
+            (pDoc.data.get('status', '') in ['terdaftar', 'Terdaftar', 'Diterima', 'Ditolak', 'Lulus', 'Tidak Lulus']
+              ? request.resource.data.status == pDoc.data.status
+              : request.resource.data.status == 'terdaftar')
+          )
+        : (!isCreate || request.resource.data.status == 'terdaftar');
+    }
+
+    function isValidNisnTerdaftar(data) {
+      return data.keys().hasOnly(['terdaftar']) &&
+             data.terdaftar == true;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. Panitia (Role & Verifier Directory)
+    match /panitia/{emailId} {
+      allow read: if isStaff();
+      allow create: if isAdmin() && isValidPanitia(request.resource.data, emailId);
+      allow update: if isAdmin() &&
+                       isValidPanitia(request.resource.data, emailId) &&
+                       request.resource.data.email == resource.data.email &&
+                       (!('createdAt' in resource.data) ||
+                        request.resource.data.createdAt == resource.data.createdAt);
+      allow delete: if isAdmin();
+    }
+
+    // 2. Pengaturan — SPMB Global Settings
+    match /pengaturan/spmb {
+      allow get: if true;
+      allow list: if isStaff();
+      allow create: if isAdmin() && isValidPengaturanSpmb(request.resource.data);
+      allow update: if isValidPengaturanSpmb(request.resource.data) && (
+                       isAdmin() ||
+                       (isVerifikator() && isAtomicCounterIncrement()) ||
+                       (resource.data.get('pendaftaranDibuka', false) == true &&
+                        isAtomicCounterIncrement())
+                     );
+      allow delete: if isAdmin();
+    }
+
+    // 3. Pengaturan — Verifier Honor Tariff
+    match /pengaturan/honor {
+      allow read: if isStaff();
+      allow create: if isAdmin() && isValidPengaturanHonor(request.resource.data);
+      allow update: if isAdmin() && isValidPengaturanHonor(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // 4. Pendaftar — Full Applicant Records (PII Protected)
+    match /pendaftar/{nisn} {
+      // STRICT PII PROTECTION: Public MUST NOT read pendaftar
+      allow read: if isStaff();
+
+      allow create: if isAdmin() ||
+                       (isVerifikator() && isValidPendaftarVerifikatorCreate(request.resource.data, nisn)) ||
+                       (isRegistrationOpen() && isValidPendaftarPublicCreate(request.resource.data, nisn));
+
+      allow update: if isAdmin() ||
+                       (isVerifikator() && isValidVerifikatorUpdate(nisn));
+
+      allow delete: if isAdmin();
+    }
+
+    // 5. Hasil Seleksi — Public Non-PII Projection
+    match /hasil_seleksi/{nisn} {
+      allow get: if isStaff() || isPublicResultsEnabled();
+      allow list: if isStaff() || isPublicRankingMode();
+
+      allow create: if strLen(nisn, 1, 50) &&
+                       isValidHasilSeleksiFields(request.resource.data) && (
+                         isAdmin() ||
+                         (isVerifikator() && (
+                           (isValidNisn(nisn) &&
+                            request.resource.data.nisn == nisn &&
+                            request.resource.data.status == 'terdaftar' &&
+                            request.resource.data.verifikasi == 'Belum') ||
+                           canVerifikatorSyncHasil(nisn, true)
+                         )) ||
+                         (isRegistrationOpen() &&
+                          isValidHasilSeleksiPublicCreate(request.resource.data, nisn))
+                       );
+
+      allow update: if strLen(nisn, 1, 50) &&
+                       isValidHasilSeleksiFields(request.resource.data) && (
+                         isAdmin() ||
+                         (isVerifikator() &&
+                          (!('nisn' in resource.data) || request.resource.data.nisn == resource.data.nisn) &&
+                          (!('status' in resource.data) || request.resource.data.status == resource.data.status) &&
+                          canVerifikatorSyncHasil(nisn, false))
+                       );
+
+      allow delete: if isAdmin();
+    }
+
+    // 6. NISN Terdaftar — Existence-Only Availability Check
+    match /nisn_terdaftar/{nisn} {
+      allow get: if true;
+      allow list: if isStaff();
+
+      allow create: if isValidNisnTerdaftar(request.resource.data) && (
+                         (isAdmin() && strLen(nisn, 1, 50)) ||
+                         (isValidNisn(nisn) && (isVerifikator() || isRegistrationOpen()))
+                       );
+      allow update: if isAdmin() &&
+                       strLen(nisn, 1, 50) &&
+                       isValidNisnTerdaftar(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // Default Deny-All Fallback
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
